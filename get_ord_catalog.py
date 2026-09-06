@@ -1,7 +1,16 @@
+import argparse
 from pathlib import Path
 import csv
 import requests
+import datetime
 from ord_schema import datasets
+
+parser = argparse.ArgumentParser()
+
+parser.add_argument(
+    "--overwrite",
+    action="store_true"
+)
 
 
 HF_API = (
@@ -9,11 +18,11 @@ HF_API = (
     "open-reaction-database/ord-data/tree/main"
 )
 
-OUTPUT = "ord_dataset_catalog.csv"
-RAW_DATA_VOLUME = Path("/Volumes/chemdata/raw/raw_data")
+METADATA_FILE = "ord_dataset_catalog.csv"
+RAW_DATA_DIR = Path("/Volumes/chemdata/raw/raw_data")
 
 
-def list_files(path="data", recursive=True):
+def list_remote_files(path="data", recursive=True):
     """List files in the ORD Hugging Face repository."""
     params = {
         "path": path,
@@ -26,72 +35,46 @@ def list_files(path="data", recursive=True):
 
     return r.json()
 
-
-def download_file(repo_path):
-    """Download one Parquet file."""
-    url = (
-        "https://huggingface.co/datasets/"
-        "open-reaction-database/ord-data/resolve/main/"
-        + repo_path
-    )
-
-    local_path = RAW_DATA_VOLUME / Path(repo_path).name
-
-    if not local_path.exists():
-        print(f"Downloading {repo_path}")
-        r = requests.get(url, stream=True)
-        r.raise_for_status()
-
-        with open(local_path, "wb") as f:
-            for chunk in r.iter_content(chunk_size=1024 * 1024):
-                if chunk:
-                    f.write(chunk)
-
-    return local_path
-
-
-def main():
-    RAW_DATA_VOLUME.mkdir(exist_ok=True)
-
-    files = list_files()
-
-    parquet_files = [
-        x["path"]
-        for x in files
-        if x["type"] == "file"
-        and x["path"].endswith(".parquet")
+def list_parquet_files():
+    files = list_remote_files()
+    return [
+        file["path"]
+        for file in files
+        if file["type"] == "file"
+        and file["path"].endswith(".parquet")
     ]
 
-    print(f"Found {len(parquet_files)} Parquet datasets")
+def load_existing_catalog():
+    if not Path(METADATA_FILE).exists():
+        return {}
 
-    rows = []
+    with open(METADATA_FILE, newline="", encoding="utf-8") as f:
+        return {
+            row["file"]: row
+            for row in csv.DictReader(f)
+        }
 
-    for i, repo_path in enumerate(parquet_files, 1):
-        print(f"[{i}/{len(parquet_files)}] {repo_path}")
 
-        local_path = download_file(repo_path)
+def get_dataset_metadata(local_path, remote_path, previous_metadata, downloaded):
+    dataset = datasets.load_dataset(local_path)
 
-        # IMPORTANT:
-        # load_dataset() returns a DatasetView for Parquet.
-        # It reads metadata/footer without materializing reactions.
-        dataset = datasets.load_dataset(local_path)
+    return {
+        "dataset_id": dataset.dataset_id,
+        "name": dataset.name,
+        "description": dataset.description,
+        "reaction_count": len(dataset.reactions),
+        "file": remote_path,
+        "updated_at": (
+            datetime.datetime.now().isoformat()
+            if downloaded
+            else previous_metadata.get("updated_at", "")
+        ),
+    }
 
-        rows.append({
-            "dataset_id": dataset.dataset_id,
-            "name": dataset.name,
-            "description": dataset.description,
-            "reaction_count": len(dataset.reactions),
-            "file": repo_path,
-        })
+def save_catalog(rows):
+    rows.sort(key=lambda row: row["dataset_id"])
 
-    rows.sort(key=lambda x: x["dataset_id"])
-
-    with open(
-        OUTPUT,
-        "w",
-        newline="",
-        encoding="utf-8",
-    ) as f:
+    with open(METADATA_FILE, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(
             f,
             fieldnames=[
@@ -100,13 +83,78 @@ def main():
                 "description",
                 "reaction_count",
                 "file",
+                "updated_at",
             ],
         )
-
         writer.writeheader()
         writer.writerows(rows)
 
-    print(f"\nWrote {len(rows)} datasets to {OUTPUT}")
+def download_file(remote_path, overwrite = False):
+    """Download one Parquet file."""
+    url = (
+        "https://huggingface.co/datasets/"
+        "open-reaction-database/ord-data/resolve/main/"
+        + remote_path
+    )
+
+    local_path = RAW_DATA_DIR / Path(remote_path).name
+    
+    if not local_path.exists() or overwrite:
+        print(f"Downloading {remote_path}")
+        r = requests.get(url, stream=True)
+        r.raise_for_status()
+
+        with open(local_path, "wb") as f:
+            for chunk in r.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+
+        return local_path, True
+
+    print(f"Skipping {remote_path} (already exists)")
+    return local_path, False
+
+
+def main():
+    args, _ = parser.parse_known_args()
+
+    RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    parquet_files = list_parquet_files()
+    previous_catalog = load_existing_catalog()
+
+    print(f"Found {len(parquet_files)} Parquet datasets")
+
+    rows = []
+    downloaded = 0
+    skipped = 0
+
+    for index, remote_path in enumerate(parquet_files, 1):
+        print(f"[{index}/{len(parquet_files)}] {remote_path}")
+
+        local_path, file_downloaded = download_file(
+            remote_path,
+            overwrite=args.overwrite,
+        )
+
+        if file_downloaded:
+            downloaded += 1
+        else:
+            skipped += 1
+
+        rows.append(
+            get_dataset_metadata(
+                local_path,
+                remote_path,
+                previous_catalog.get(remote_path, {}),
+                file_downloaded,
+            )
+        )
+
+    save_catalog(rows)
+
+    print(f"\nWrote {len(rows)} datasets to {METADATA_FILE}")
+    print(f"Downloaded: {downloaded}  Skipped: {skipped}")
 
 
 if __name__ == "__main__":
